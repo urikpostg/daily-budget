@@ -922,6 +922,61 @@
   </div>
 </div>
 
+<script>
+// Paint the last-known budget before Firebase loads.
+//
+// Every screen starts hidden and only onAuthStateChanged reveals one, so until auth resolves
+// the page is blank. Auth has to download ~170 KB of SDK first, and when the cached ID token
+// has expired (they last an hour) it also waits on a network token refresh — which is why a
+// morning launch could sit empty for many seconds. render() stores its finished display
+// strings; this replays them so the screen is usable immediately, and the live data quietly
+// replaces it a moment later.
+(function(){
+  try{
+    var raw = localStorage.getItem('dailyBudgetSnap');
+    if(!raw) return;
+    var s = JSON.parse(raw);
+    if(!s || s.v !== 1 || !s.id) return;
+
+    // Only replay it when this load is actually heading for that same budget.
+    var want = new URLSearchParams(location.search).get('id');
+    if(want && want !== s.id) return;
+
+    var q = function(sel){ return document.querySelector(sel); };
+    var set = function(sel, txt){ var e = q(sel); if(e) e.textContent = txt == null ? '' : txt; };
+    var amt = function(sel, txt, cls){ var e = q(sel); if(e){ e.textContent = txt; e.className = cls; } };
+
+    set('#budgetTitle', s.title);
+    set('#datesub', s.sub);
+    amt('#amtDaily', s.dailyT, s.dailyC);
+    set('#detailDaily', s.dailyD);
+    amt('#amtRemain', s.remT, s.remC);
+    set('#detailRemain', s.remD);
+    set('#savingsAmt', s.savT);
+    set('#savingsSub', s.savS);
+    if(q('#leftover')) q('#leftover').value = s.leftover || '';
+    if(q('#excludeToday')) q('#excludeToday').checked = !!s.excl;
+
+    // Rows are display markup; their handlers are delegated from the list containers, which
+    // the module binds after this runs, so restoring innerHTML keeps them working.
+    if(q('#paymentsList')) q('#paymentsList').innerHTML = s.pay || '';
+    if(q('#oneoffList')) q('#oneoffList').innerHTML = s.one || '';
+
+    [['#paymentsSummary', s.paySum, ['#sumPayTotal', '#sumPayPaid', '#sumPayLeft']],
+     ['#oneoffSummary',   s.oneSum, ['#sumOneTotal', '#sumOnePaid', '#sumOneLeft']]
+    ].forEach(function(g){
+      var el = q(g[0]);
+      if(!el || !g[1]) return;
+      el.style.display = g[1].show || 'none';
+      (g[2]).forEach(function(sel, i){ set(sel, (g[1].v || [])[i]); });
+    });
+
+    set('#syncNote', 'Updating\u2026');
+    q('#budgetScreen').style.display = 'block';
+  }catch(e){}
+})();
+</script>
+
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { initializeFirestore, doc, getDoc, setDoc, onSnapshot, arrayUnion, arrayRemove,
@@ -979,10 +1034,43 @@ function lastBudget(){
     return r;
   }catch(e){ return null; }
 }
+const SNAP_KEY = 'dailyBudgetSnap';
+
+// Everything the boot script at the bottom of this file needs to paint a usable budget screen
+// before Firebase has loaded. Display strings only, captured after render() computed them, so
+// the boot script duplicates none of this logic and can never disagree with it.
+function sumSnap(wrapSel, valueSels){
+  const el = $(wrapSel);
+  if(!el) return null;
+  return { show: el.style.display, v: valueSels.map(sel => { const e = $(sel); return e ? e.textContent : ''; }) };
+}
+function saveSnapshot(){
+  if(!budgetId) return;
+  try{
+    localStorage.setItem(SNAP_KEY, JSON.stringify({
+      v: 1,
+      id: budgetId,
+      title: budgetName || 'Daily Budget',
+      sub: $('#datesub').textContent,
+      dailyT: $('#amtDaily').textContent, dailyC: $('#amtDaily').className, dailyD: $('#detailDaily').textContent,
+      remT: $('#amtRemain').textContent, remC: $('#amtRemain').className, remD: $('#detailRemain').textContent,
+      savT: $('#savingsAmt').textContent, savS: $('#savingsSub').textContent,
+      leftover: $('#leftover').value,
+      excl: !!$('#excludeToday').checked,
+      pay: $('#paymentsList').innerHTML,
+      one: $('#oneoffList').innerHTML,
+      paySum: sumSnap('#paymentsSummary', ['#sumPayTotal', '#sumPayPaid', '#sumPayLeft']),
+      oneSum: sumSnap('#oneoffSummary', ['#sumOneTotal', '#sumOnePaid', '#sumOneLeft'])
+    }));
+  }catch(e){}
+}
+function forgetSnapshot(){ try{ localStorage.removeItem(SNAP_KEY); }catch(e){} }
+
 function forgetLastBudget(id){
   const r = lastBudget();
   if(id && (!r || r.id !== id)) return;    // only forget the one we were asked about
   try{ localStorage.removeItem(LAST_KEY); }catch(e){}
+  forgetSnapshot();
 }
 
 let budgetId = new URLSearchParams(location.search).get('id') || null;
@@ -1725,6 +1813,8 @@ function render(){
       });
     }
   }
+
+  saveSnapshot();
 }
 
 // Faint pencil beside the name, so a row reads as tappable-to-edit.
@@ -2799,6 +2889,29 @@ $('#catPick').addEventListener('click', async e => {
 });
 
 window.addEventListener('popstate', () => route());
+
+// ---------- Service worker ----------
+// Caches the shell and the Firebase SDK so a launch doesn't re-download ~170 KB before any
+// app code runs. Purely a cache: it sends nothing and receives no push.
+if('serviceWorker' in navigator){
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
+  });
+  // Cache-first means a fresh deploy would otherwise go unnoticed until the next launch.
+  navigator.serviceWorker.addEventListener('message', e => {
+    if(e.data && e.data.type === 'update-ready') showUpdateToast();
+  });
+}
+function showUpdateToast(){
+  const t = $('#toast');
+  if(!t || t.dataset.update === '1') return;
+  t.dataset.update = '1';
+  t.textContent = 'New version ready — tap to reload';
+  t.style.pointerEvents = 'auto';
+  t.style.cursor = 'pointer';
+  t.classList.add('show');
+  t.addEventListener('click', () => location.reload(), { once: true });
+}
 
 // init
 initGsi();              // set up Google Identity Services + render the sign-in button
