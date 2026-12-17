@@ -504,6 +504,50 @@
   .segc button.active{ background:var(--accent2); color:#fff; }
 
   .payment.past{ opacity:.7; }
+  /* Overdue is money still owed, so it must read as urgent rather than faded out. */
+  .payment.over{ border-color:rgba(255,69,58,.5); }
+  .payment.over::after{ content:''; position:absolute; left:0; top:0; bottom:0; width:3px;
+                        background:var(--danger); border-radius:14px 0 0 14px; }
+  .payment{ position:relative; overflow:hidden; }
+  .payment .meta .od{ color:var(--danger); font-weight:700; }
+  .payment .amt.tappable{ cursor:pointer; border-radius:9px; padding:3px 7px; margin:-3px -7px;
+                          border:1px dashed transparent; transition:border-color .16s, background .16s; }
+  @media (hover:hover){ .payment .amt.tappable:hover{ border-color:var(--accent2); background:rgba(10,132,255,.09); } }
+  .payment .amt.tappable:active{ background:rgba(10,132,255,.14); }
+  body.readonly .payment .amt.tappable{ cursor:default; border:none; }
+  /* how far through a part-paid one-off we are */
+  .obar{ position:absolute; left:0; bottom:0; height:3px; background:var(--accent);
+         transition:width .3s var(--ease-out); }
+
+  /* inline "record a payment" editor, opened from the amount */
+  .payrow{ background:var(--card2); border:1px solid var(--accent2); border-radius:14px;
+           padding:12px 14px; margin:-2px 0 10px; display:flex; flex-direction:column; gap:9px; }
+  .payrow .ttl{ font-size:12.5px; color:var(--muted); }
+  .payrow .ttl b{ color:var(--text); }
+  .payrow .prow{ display:flex; gap:8px; }
+  .payrow input{ flex:1; min-width:0; background:var(--bg); border:1px solid var(--border);
+                 color:var(--text); border-radius:10px; padding:10px 12px; font:inherit;
+                 font-size:16px; font-weight:600; }
+  .payrow input:focus{ outline:none; border-color:var(--accent2); }
+  .payrow .pbtn{ border:1px solid var(--border); background:var(--card); color:var(--text);
+                 border-radius:10px; padding:10px 13px; font:inherit; font-size:13.5px;
+                 font-weight:700; cursor:pointer; }
+  .payrow .pbtn.go{ background:var(--accent); border-color:var(--accent); color:#fff; }
+  .payrow .pbtn.ghost{ background:none; border-color:transparent; color:var(--muted); }
+
+  /* floating add button */
+  .fab{
+    position:fixed; right:18px; bottom:calc(18px + env(safe-area-inset-bottom));
+    width:56px; height:56px; border-radius:50%; border:none; background:var(--accent);
+    color:#fff; box-shadow:0 6px 20px rgba(0,0,0,.35); cursor:pointer; z-index:20;
+    display:flex; align-items:center; justify-content:center;
+    transition:transform .16s var(--ease-out), opacity .16s;
+  }
+  .fab svg{ width:26px; height:26px; display:block; }
+  .fab:active{ transform:scale(.9); }
+  body.readonly .fab{ display:none; }
+  /* keep the last row clear of the button */
+  #budgetScreen main{ padding-bottom:96px; }
   /* Salary tax block + the gross → net breakdown it previews */
   .taxbox{ border-top:1px solid var(--border); margin-top:14px; padding-top:14px; }
   .brk{ background:var(--card2); border:1px solid var(--border); border-radius:12px; padding:12px 14px; margin-top:12px; text-align:left; }
@@ -532,6 +576,9 @@
       align-items:stretch;
     }
     #unpaidGrid .payment, #paidGrid .payment, #oneoffGrid .payment{ margin-bottom:0; height:100%; }
+    /* the editor must run the full width, or the grid drops it in the column beside an
+       unrelated row instead of under the one being paid */
+    #oneoffGrid .payrow{ grid-column:1 / -1; margin:0; }
 
     .modal-backdrop{ align-items:center; padding:20px; --sheet-from:scale(.92); --sheet-from-op:0; }
     .modal-sheet{ border-radius:20px; max-width:520px; max-height:80vh; max-height:80dvh; }
@@ -660,6 +707,10 @@
     <div id="oneoffList"><div class="empty">No one-off expenses</div></div>
   </div>
 </main>
+
+<button class="fab" id="fab" type="button" aria-label="Add expense" title="Add expense">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+</button>
 </div><!-- /budgetScreen -->
 
 <div class="toast" id="toast"></div>
@@ -1112,6 +1163,8 @@ let selectedCurrency = 'UAH';
 let addKind = 'regular';     // 'regular' | 'oneoff' — add-expense modal mode
 let addWhen = 'after';       // 'after' | 'dom' — how a regular payment is timed
 let editingId = null;        // id being edited in the expense modal, or null when adding
+let payOpenId = null;        // one-off whose inline "record a payment" editor is open
+let payDraft  = '';          // what's typed in it, kept across re-renders from sync
 let addCategory = null;      // selected category id in the add-expense picker
 let savAddCurrency = 'UAH';  // Add-to-savings currency
 let setSalaryCurrency = 'UAH';
@@ -1851,18 +1904,43 @@ function todayMidnight(){ const n = new Date(); return new Date(n.getFullYear(),
 // A one-off only affects THIS cycle's budget when it's unpaid, not past, and due before the next
 // salary. Ones due after payday belong to the next cycle; past ones are assumed already reflected
 // in the card balance — counting either would be wrong.
+// How much of a one-off has been settled. Entries made before part-payments existed carry
+// only the boolean, so they read as all-or-nothing — nothing stored needs migrating.
+function oneoffPaid(o){
+  if(o.paidUAH != null) return Math.max(0, Number(o.paidUAH) || 0);
+  return o.paid ? (Number(o.amountUAH) || 0) : 0;
+}
+function oneoffLeft(o){ return Math.max(0, (Number(o.amountUAH) || 0) - oneoffPaid(o)); }
+function oneoffDone(o){
+  const amt = Number(o.amountUAH) || 0;
+  return amt > 0 ? oneoffPaid(o) >= amt : !!o.paid;
+}
+
+// A one-off counts against this cycle while any of it is still owed and it falls due before
+// the next salary. An overdue one keeps counting rather than quietly disappearing: if it is
+// genuinely unpaid, dropping it would overstate the budget with no signal anywhere, whereas
+// counting one you forgot to tick merely makes you briefly too frugal — and the fix is
+// visible in the list. Only what is due after payday belongs to the next cycle.
 function oneoffState(o){
-  if(o.paid) return 'paid';
+  if(oneoffDone(o)) return 'paid';
   const due = oneoffDueDate(o).getTime();
-  const today = todayMidnight().getTime();
-  const nextSal = nextSalaryDate(new Date()).getTime();
-  if(due < today) return 'past';
-  if(due >= nextSal) return 'future';   // next salary cycle
+  if(due >= nextSalaryDate(new Date()).getTime()) return 'future';
+  if(due < todayMidnight().getTime()) return 'overdue';
   return 'active';
 }
-function oneoffCounts(o){ return oneoffState(o) === 'active'; }
+function oneoffCounts(o){ const st = oneoffState(o); return st === 'active' || st === 'overdue'; }
 function unpaidOneoffTotal(){
-  return (state.oneoffs || []).filter(oneoffCounts).reduce((s,o) => s + (Number(o.amountUAH)||0), 0);
+  return (state.oneoffs || []).filter(oneoffCounts).reduce((s,o) => s + oneoffLeft(o), 0);
+}
+
+// Add a part-payment, never more than is outstanding. o.paid is kept in step so anything
+// still reading the old boolean — including an older client on another device — stays right.
+function recordOneoffPayment(o, amount){
+  const add = Math.max(0, Math.min(Number(amount) || 0, oneoffLeft(o)));
+  if(!(add > 0)) return false;
+  o.paidUAH = oneoffPaid(o) + add;
+  o.paid = oneoffDone(o);
+  return true;
 }
 function oneoffRowHtml(o){
   const usdLine = o.currency === 'USD' ? `<div class="usd">$${fmt(o.amountUSD)}</div>` : '';
@@ -1870,21 +1948,52 @@ function oneoffRowHtml(o){
   const due = oneoffDueDate(o);
   const dueLabel = due.toLocaleDateString('en-GB', {day:'numeric', month:'short'});
   const st = oneoffState(o);
-  const dim = (st === 'past' || st === 'future') ? 'past' : '';
-  const note = st === 'paid' ? ' · paid' : st === 'past' ? ' · past' : st === 'future' ? ' · next cycle' : '';
+  const fin = st === 'paid';
+  // Only a next-cycle item is dimmed. An overdue one is money still owed, so it stays loud.
+  const dim = st === 'future' ? 'past' : '';
+  const note = fin ? ' · paid'
+             : st === 'overdue' ? ' · <span class="od">overdue</span>'
+             : st === 'future'  ? ' · next cycle' : '';
+  const settled = oneoffPaid(o);
+  const part = !fin && settled > 0;
   const chip = o.category ? catChipHtml(o.category) + ' ' : '';
+  const total = Number(o.amountUAH) || 0;
+  const pct = part && total > 0 ? Math.min(100, Math.round(settled / total * 100)) : 0;
+
+  // Part-paid rows lead with what's left, since that's the figure the budget uses.
+  const amtInner = part
+    ? `<div class="uah">₴${fmt(oneoffLeft(o))}</div><div class="usd">of ₴${fmt(total)}</div>`
+    : `<div class="uah">₴${fmt(total)}</div>${usdLine}${eurLine}`;
+  const amtAttrs = fin ? 'class="amt"' : 'class="amt tappable" data-action="pay"';
+
   return `
-  <div class="payment ${o.paid?'paid':''} ${dim}" data-id="${escapeHtml(o.id)}">
-    <div class="check" data-action="toggle">${o.paid?'✓':''}</div>
+  <div class="payment ${fin?'paid':''} ${dim} ${st==='overdue'?'over':''}" data-id="${escapeHtml(o.id)}">
+    <div class="check" data-action="toggle">${fin?'✓':''}</div>
     <div class="info" data-action="edit">
-      <div class="name ${o.paid?'paid-strike':''}">${escapeHtml(o.name)}${PENCIL}</div>
+      <div class="name ${fin?'paid-strike':''}">${escapeHtml(o.name)}${PENCIL}</div>
       <div class="meta">${chip}${dueLabel}${note}</div>
     </div>
-    <div class="amt">
-      <div class="uah">₴${fmt(o.amountUAH)}</div>
-      ${usdLine}${eurLine}
-    </div>
+    <div ${amtAttrs}>${amtInner}</div>
     <button class="del" data-action="delete">✕</button>
+    ${pct > 0 ? `<div class="obar" style="width:${pct}%"></div>` : ''}
+  </div>${payRowHtml(o)}`;
+}
+
+// The inline editor, shown under the row whose amount was tapped.
+function payRowHtml(o){
+  if(payOpenId !== o.id || oneoffDone(o)) return '';
+  return `
+  <div class="payrow" data-pay-id="${escapeHtml(o.id)}">
+    <div class="ttl">Record a payment towards <b>${escapeHtml(o.name)}</b> — ₴${fmt(oneoffLeft(o))} outstanding</div>
+    <div class="prow">
+      <input id="payAmt" type="text" inputmode="decimal" value="${escapeHtml(payDraft)}" aria-label="Amount paid now">
+      <button class="pbtn go" data-action="payrec" type="button">Record</button>
+    </div>
+    <div class="prow">
+      <button class="pbtn" data-action="payhalf" type="button">Half</button>
+      <button class="pbtn" data-action="payfull" type="button">Pay in full</button>
+      <button class="pbtn ghost" data-action="paycancel" type="button">Cancel</button>
+    </div>
   </div>`;
 }
 // ---------- Totals strips ----------
@@ -1913,11 +2022,10 @@ function oneoffsThisCycle(){
   const now = new Date();
   const from = lastSalaryDate(now).getTime();
   const to = nextSalaryDate(now).getTime();
-  const today = todayMidnight().getTime();
   return (state.oneoffs || []).filter(o => {
+    if(oneoffCounts(o)) return true;              // still owed before payday, however old
     const due = oneoffDueDate(o).getTime();
-    if(due < from || due >= to) return false;
-    return o.paid || due >= today;
+    return due >= from && due < to;               // plus what's already settled this cycle
   });
 }
 function renderOneoffSummary(){
@@ -1925,9 +2033,8 @@ function renderOneoffSummary(){
   if(!el) return;
   const items = oneoffsThisCycle();
   if(items.length === 0){ el.style.display = 'none'; return; }
-  const sum = list => list.reduce((s,o) => s + (Number(o.amountUAH)||0), 0);
-  const total = sum(items);
-  const paid = sum(items.filter(o => o.paid));
+  const total = items.reduce((s,o) => s + (Number(o.amountUAH)||0), 0);
+  const paid  = items.reduce((s,o) => s + oneoffPaid(o), 0);
   el.style.display = 'flex';
   $('#sumOneTotal').textContent = '₴' + fmt0(total);
   $('#sumOnePaid').textContent  = '₴' + fmt0(paid);
@@ -2561,16 +2668,47 @@ $('#paymentsList').addEventListener('click', async e => {
 
 $('#oneoffList').addEventListener('click', async e => {
   if(!canEdit()){ showToast('Read-only — ask the owner for edit access'); return; }
+  const action = e.target.closest('[data-action]')?.dataset.action;
+
+  // Actions inside the inline editor: it isn't a .payment row, so handle it before that lookup.
+  const payWrap = e.target.closest('[data-pay-id]');
+  if(payWrap){
+    const o = (state.oneoffs || []).find(x => x.id === payWrap.dataset.payId);
+    if(!o) { payOpenId = null; render(); return; }
+    if(action === 'paycancel'){ payOpenId = null; payDraft = ''; render(); return; }
+    let amount = null;
+    if(action === 'payrec')       amount = parseFloat(($('#payAmt') || {}).value);
+    else if(action === 'payhalf') amount = oneoffLeft(o) / 2;
+    else if(action === 'payfull') amount = oneoffLeft(o);
+    else return;
+    if(!recordOneoffPayment(o, amount)){ showToast('Enter an amount to record'); return; }
+    payOpenId = null; payDraft = '';
+    save(); render();
+    showToast(oneoffDone(o) ? 'Settled in full' : `₴${fmt0(oneoffLeft(o))} still to go`);
+    return;
+  }
+
   const row = e.target.closest('.payment'); if(!row) return;
   const id = row.dataset.id;
-  const action = e.target.closest('[data-action]')?.dataset.action;
-  if(action === 'toggle'){
+  if(action === 'pay'){
+    const o = (state.oneoffs || []).find(o => o.id === id); if(!o) return;
+    payOpenId = payOpenId === id ? null : id;
+    payDraft = payOpenId ? String(oneoffLeft(o)) : '';
+    render();
+    const f = $('#payAmt'); if(f) f.select();
+  } else if(action === 'toggle'){
     const o = (state.oneoffs || []).find(o => o.id === id); if(!o) return;
     const checkEl = e.target.closest('.check');
-    const goingPaid = !o.paid;
+    const goingPaid = !oneoffDone(o);
     if(checkEl){ checkEl.classList.add(goingPaid ? 'checking' : 'unchecking'); if(goingPaid) checkEl.textContent = '✓'; }
     row.style.pointerEvents = 'none';
-    setTimeout(() => { o.paid = !o.paid; save(); render(); }, reduceMotion ? 0 : (goingPaid ? 380 : 240));
+    setTimeout(() => {
+      // Ticking the circle is still all-or-nothing; clearing it wipes any part-payment too.
+      o.paidUAH = goingPaid ? (Number(o.amountUAH) || 0) : 0;
+      o.paid = goingPaid;
+      if(payOpenId === id){ payOpenId = null; payDraft = ''; }
+      save(); render();
+    }, reduceMotion ? 0 : (goingPaid ? 380 : 240));
   } else if(action === 'edit'){
     openEditExpense('oneoff', id);
   } else if(action === 'delete'){
@@ -2579,6 +2717,17 @@ $('#oneoffList').addEventListener('click', async e => {
       save();
       render();
     }
+  }
+});
+
+$('#oneoffList').addEventListener('input', e => {
+  if(e.target && e.target.id === 'payAmt') payDraft = e.target.value;
+});
+$('#oneoffList').addEventListener('keydown', e => {
+  if(e.target && e.target.id === 'payAmt' && e.key === 'Enter'){
+    e.preventDefault();
+    const b = e.target.closest('.payrow').querySelector('[data-action="payrec"]');
+    if(b) b.click();
   }
 });
 
@@ -2754,6 +2903,7 @@ function closeDrawer(){ hideOverlay($('#drawerBackdrop')); }
 $('#menuBtn').addEventListener('click', openDrawer);
 $('#drawerBackdrop').addEventListener('click', e => { if(e.target === $('#drawerBackdrop')) closeDrawer(); });
 $('#menuAddPayment').addEventListener('click', () => { closeDrawer(); openAddPayment(); });
+$('#fab').addEventListener('click', () => openAddPayment());
 $('#menuBudgets').addEventListener('click', () => { closeDrawer(); goHome(); });
 $('#menuHistory').addEventListener('click', () => { closeDrawer(); selectedStatIndex = null; renderStatsChart(); openModal($('#statsModalBackdrop')); });
 $('#menuShare').addEventListener('click', () => { closeDrawer(); openModal($('#shareModalBackdrop')); });
@@ -2808,7 +2958,7 @@ function openAddPayment(){
   $('#addBtn').textContent = 'Add expense';
   $('#kindSeg').style.display = '';
   $('#addAnotherWrap').style.display = '';
-  addKind = 'regular';
+  addKind = 'oneoff';      // the common case from the floating button; the segment switches it
   setAddWhen('after');
   addCategory = null;
   renderCatPick();
