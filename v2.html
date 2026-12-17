@@ -548,6 +548,9 @@
   body.readonly .fab{ display:none; }
   /* keep the last row clear of the button */
   #budgetScreen main{ padding-bottom:96px; }
+  /* While the inline editor is open the keyboard covers the lower half of the screen. Without
+     somewhere to scroll to, a short list can't lift the field above it at all. */
+  body.paying #budgetScreen main{ padding-bottom:60vh; }
   /* Salary tax block + the gross → net breakdown it previews */
   .taxbox{ border-top:1px solid var(--border); margin-top:14px; padding-top:14px; }
   .brk{ background:var(--card2); border:1px solid var(--border); border-radius:12px; padding:12px 14px; margin-top:12px; text-align:left; }
@@ -1979,6 +1982,51 @@ function oneoffRowHtml(o){
   </div>${payRowHtml(o)}`;
 }
 
+// iOS raises the keyboard over the lower half of the screen, and won't reliably scroll to an
+// element that was created in the same frame — so the field you're meant to type into ends up
+// behind the keyboard with nothing visible to aim at. Put the row itself just under the sticky
+// header instead: the editor sits directly beneath it, well inside the part that stays visible.
+function revealPayEditor(){
+  const input = $('#payAmt');
+  if(input){
+    try{ input.focus({ preventScroll: true }); }catch(e){ input.focus(); }
+    try{ input.setSelectionRange(0, input.value.length); }catch(e){}
+  }
+
+  // Place the whole editor, not just the field: typing an amount is no use if Record is
+  // below the fold. Scroll instantly rather than smoothly, so the correction below can't
+  // land mid-animation and measure positions that are still moving.
+  const place = () => {
+    const el = $('.payrow');
+    if(!el) return;
+    const row  = el.previousElementSibling || el;
+    const head = document.querySelector('#budgetScreen header');
+    const headH = head ? head.getBoundingClientRect().height : 0;
+    const top = headH + 8;
+    // visualViewport shrinks to exclude the keyboard; innerHeight does not.
+    const vv = window.visualViewport;
+    const bottom = (vv ? vv.offsetTop + vv.height : window.innerHeight) - 16;
+
+    const r = el.getBoundingClientRect();
+    const a = row.getBoundingClientRect();
+    let delta = 0;
+    if(r.bottom > bottom)   delta = r.bottom - bottom;    // editor runs past the keyboard
+    else if(a.top < top)    delta = a.top - top;          // row is tucked under the header
+    // never scroll so far that the row being paid disappears behind the header
+    if(delta > 0) delta = Math.min(delta, Math.max(0, a.top - top));
+    if(delta) window.scrollBy({ top: delta, behavior: 'auto' });
+  };
+
+  place();
+  // The keyboard animates in after the tap, so place again once it has resized the viewport.
+  const vv = window.visualViewport;
+  if(vv){
+    vv.addEventListener('resize', place, { once: true });
+    setTimeout(() => vv.removeEventListener('resize', place), 1500);
+  }
+  setTimeout(place, 420);
+}
+
 // The inline editor, shown under the row whose amount was tapped.
 function payRowHtml(o){
   if(payOpenId !== o.id || oneoffDone(o)) return '';
@@ -2044,6 +2092,7 @@ function renderOneoffSummary(){
 function renderOneoffList(){
   const list = $('#oneoffList');
   if(!list) return;
+  document.body.classList.toggle('paying', !!payOpenId);
   const items = state.oneoffs || [];
   if(items.length === 0){ list.innerHTML = '<div class="empty">No one-off expenses</div>'; return; }
   const sorted = [...items].sort((a,b) => oneoffDueDate(a) - oneoffDueDate(b));
@@ -2695,7 +2744,7 @@ $('#oneoffList').addEventListener('click', async e => {
     payOpenId = payOpenId === id ? null : id;
     payDraft = payOpenId ? String(oneoffLeft(o)) : '';
     render();
-    const f = $('#payAmt'); if(f) f.select();
+    if(payOpenId) revealPayEditor();
   } else if(action === 'toggle'){
     const o = (state.oneoffs || []).find(o => o.id === id); if(!o) return;
     const checkEl = e.target.closest('.check');
