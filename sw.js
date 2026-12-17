@@ -28,7 +28,10 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys()
-      .then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))
+      // Only our own old versions. CacheStorage is shared across the whole origin, so a
+      // blanket sweep here would delete the lunchbox app's cache from under it.
+      .then(ks => Promise.all(ks.filter(k => k.startsWith('daily-budget-') && k !== CACHE)
+                                .map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -60,6 +63,10 @@ self.addEventListener('fetch', e => {
   }
 
   if(new URL(url).origin !== self.location.origin) return;
+
+  // The lunchbox app under /lunchbox/ ships its own worker and cache. Our scope covers its
+  // pages, so leave them alone rather than racing it to serve and cache them.
+  if(new URL(url).pathname.includes('/lunchbox/')) return;
 
   // Shell: serve from cache first so a launch never waits on the network, then refresh in
   // the background. The page carries ?id=<budget>, so document lookups must ignore the
